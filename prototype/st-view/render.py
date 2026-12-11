@@ -269,7 +269,145 @@ def parse_c(view, o):
     return out
 
 
-LAYOUTS = {'A-plain': (render_a, parse_a), 'B-outline': (render_b, parse_b), 'C-markers': (render_c, parse_c)}
+# ------------------------------------- layout D: standard shape (agreed, Q1-Q5)
+# Declaration, then the members (METHOD ... END_METHOD; PROPERTY ... GET ...
+# END_GET ... END_PROPERTY), then the object's body, then a generated
+# END_FUNCTION_BLOCK / END_PROGRAM / END_FUNCTION / END_INTERFACE -- the shape
+# tree-sitter-iec61131-3-st parses.  A member's folder is one
+# {folder '...'} line above it.  GUIDs are hidden; members match by name.
+# Members in file order.  Where a declaration's end can't be told from the
+# body by rule, and only there, the line (*@ body *) marks it.
+
+MARK = '(*@ body *)'
+END_OF = {'FUNCTION_BLOCK': 'END_FUNCTION_BLOCK', 'PROGRAM': 'END_PROGRAM',
+          'FUNCTION': 'END_FUNCTION', 'INTERFACE': 'END_INTERFACE'}
+
+
+def lines_of(s):
+    s = norm(s or '')
+    return s.split('\n') if s else []
+
+
+def pair(decl, body):
+    """Lines for a declaration and its body (None: no body)."""
+    dl = lines_of(decl)
+    if body is None:
+        return dl
+    bl = lines_of(body)
+    if split_decl(dl + bl) == len(dl):
+        return dl + bl
+    return dl + [MARK] + bl
+
+
+def unpair(block, has_body):
+    if not has_body:
+        return '\n'.join(block), None
+    if MARK in block:
+        k = block.index(MARK)
+        return '\n'.join(block[:k]), '\n'.join(block[k + 1:])
+    k = split_decl(block)
+    return '\n'.join(block[:k]), '\n'.join(block[k:])
+
+
+def kind_end(decl):
+    m = re.search(r'^\s*(FUNCTION_BLOCK|PROGRAM|FUNCTION|INTERFACE)\b', decl or '', re.M)
+    return END_OF[m.group(1)] if m else None
+
+
+def member_d(m):
+    out = []
+    if m['folder']:
+        out.append("{folder '%s'}" % m['folder'].rstrip('\\'))
+    if m['kind'] == 'METHOD':
+        out += pair(m['decl'], m['impl'])
+        out.append('END_METHOD')
+    else:
+        out += lines_of(m['decl'])
+        for a in m['accessors']:
+            out.append(a['which'].upper())
+            out += pair(a['decl'], a['impl'])
+            out.append('END_' + a['which'].upper())
+        out.append('END_PROPERTY')
+    return out
+
+
+def render_d(o):
+    end = kind_end(o['decl'])
+    if not o['members']:
+        out = pair(o['decl'], o['impl'])
+    else:
+        out = lines_of(o['decl'])
+        for m in o['members']:
+            out += [''] + member_d(m)
+        if o['impl'] is not None:
+            out += [''] + lines_of(o['impl'])
+    if end:
+        out.append(end)
+    return '\n'.join(out) + '\n'
+
+
+def parse_d(view, o):
+    lines = view.split('\n')
+    while lines and lines[-1] == '':
+        lines.pop()
+    if lines and lines[-1] in END_OF.values():
+        lines.pop()
+    has = {k for k, _ in sections(o)}
+    starts = []
+    for k, l in enumerate(lines):
+        if re.match(r'^(METHOD|PROPERTY)\b', l):
+            j = k
+            while j > 0 and lines[j - 1].startswith('{'):
+                j -= 1
+            starts.append(j)
+    out = []
+    if not starts:
+        d, b = unpair(lines, ('impl',) in has)
+        out.append((('decl',), d))
+        if b is not None:
+            out.append((('impl',), b))
+        return out
+    head = lines[:starts[0]]
+    if head and head[-1] == '':
+        head = head[:-1]
+    out.append((('decl',), '\n'.join(head)))
+    pos = 0
+    for s in starts:
+        if s < pos:
+            continue
+        hdr = next(l for l in lines[s:] if not l.startswith('{'))
+        endtok = 'END_METHOD' if hdr.startswith('METHOD') else 'END_PROPERTY'
+        e = lines.index(endtok, s)
+        block = lines[s:e]
+        pos = e + 1
+        if block[0].startswith("{folder '"):
+            block = block[1:]
+        name = re.match(r'^(?:METHOD|PROPERTY)\s+(?:(?:PUBLIC|PRIVATE|PROTECTED|INTERNAL|FINAL|ABSTRACT)\s+)*(\w+)', hdr).group(1)
+        if endtok == 'END_METHOD':
+            d, b = unpair(block, ('m', name, 'impl') in has)
+            out.append((('m', name, 'decl'), d))
+            if b is not None:
+                out.append((('m', name, 'impl'), b))
+        else:
+            k = next(i for i, l in enumerate(block) if l in ('GET', 'SET'))
+            out.append((('m', name, 'decl'), '\n'.join(block[:k])))
+            while k < len(block):
+                which = block[k].title()
+                endk = block.index('END_' + block[k], k)
+                d, b = unpair(block[k + 1:endk], ('m', name, which, 'impl') in has)
+                out.append((('m', name, which, 'decl'), d))
+                if b is not None:
+                    out.append((('m', name, which, 'impl'), b))
+                k = endk + 1
+    tail = lines[pos:]
+    if tail and tail[0] == '':
+        tail = tail[1:]
+    if ('impl',) in has:
+        out.append((('impl',), '\n'.join(tail)))
+    return out
+
+
+LAYOUTS = {'A-plain': (render_a, parse_a), 'B-outline': (render_b, parse_b), 'C-markers': (render_c, parse_c), 'D-standard': (render_d, parse_d)}
 
 
 def check(path):
